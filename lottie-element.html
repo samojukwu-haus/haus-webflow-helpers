@@ -1,0 +1,247 @@
+<script>
+/**
+ * <lottie-element> — now with `preload` support.
+ *
+ * preload  "auto" | "true" | "metadata" | "none"      default: "auto"
+ *   auto/true/metadata -> fetch + parse the JSON up front, build from
+ *                         in-memory animationData (no fetch delay on play)
+ *   none               -> defer fetching the JSON until the animation is
+ *                         actually about to play (autoplay / trigger fires)
+ */
+(function () {
+  const LOTTIE_CDN =
+    "https://cdnjs.cloudflare.com/ajax/libs/bodymovin/5.12.2/lottie.min.js";
+
+  let lottieLoadPromise = null;
+
+  function ensureLottieLib() {
+    if (window.lottie) return Promise.resolve(window.lottie);
+    if (lottieLoadPromise) return lottieLoadPromise;
+    lottieLoadPromise = new Promise((resolve, reject) => {
+      const script = document.createElement("script");
+      script.src = LOTTIE_CDN;
+      script.async = true;
+      script.onload = () => resolve(window.lottie);
+      script.onerror = () =>
+        reject(new Error("lottie-element: failed to load lottie-web from CDN"));
+      document.head.appendChild(script);
+    });
+    return lottieLoadPromise;
+  }
+
+  function toBool(val, fallback) {
+    if (val === null || val === undefined) return fallback;
+    return val === "" || val === "true";
+  }
+
+  /* ---- NEW: shared cache so multiple elements sharing a src fetch once ---- */
+  const jsonCache = new Map(); // src -> Promise<animationData>
+  function fetchAnimationData(src) {
+    if (jsonCache.has(src)) return jsonCache.get(src);
+    const p = fetch(src).then((r) => {
+      if (!r.ok) throw new Error("lottie-element: fetch failed " + r.status + " for " + src);
+      return r.json();
+    });
+    jsonCache.set(src, p);
+    return p;
+  }
+
+  class LottieElement extends HTMLElement {
+    static get observedAttributes() {
+      /* CHANGED: added "preload" */
+      return ["src", "loop", "autoplay", "reverse", "renderer", "duration", "trigger", "preload"];
+    }
+
+    connectedCallback() {
+      this.anim = null;
+      this._observer = null;
+      this._hasPlayedOnce = false;
+      this._built = false;          /* NEW: whether the anim has been built yet */
+      if (!this.style.display) this.style.display = "block";
+      this._init();
+    }
+
+    disconnectedCallback() {
+      if (this._observer) this._observer.disconnect();
+      if (this.anim) this.anim.destroy();
+    }
+
+    attributeChangedCallback(name, oldVal, newVal) {
+      if (oldVal === newVal || !this.anim) return;
+      if (name === "src") {
+        this._init();
+      } else {
+        this._applySettings();
+      }
+    }
+
+    /* NEW: normalise the preload attribute */
+    _preloadMode() {
+      const raw = (this.getAttribute("preload") || "auto").toLowerCase();
+      if (raw === "none") return "none";
+      // "auto", "true", "metadata", anything else -> eager
+      return "auto";
+    }
+
+    async _init() {
+      const src = this.getAttribute("src");
+      if (!src) {
+        console.warn("lottie-element: missing required src attribute", this);
+        return;
+      }
+
+      const preload = this._preloadMode();
+      const triggerMode = this.getAttribute("trigger") || "auto";
+      const autoplay = toBool(this.getAttribute("autoplay"), true);
+
+      /* Will the animation want to start on its own right away?
+         Only "auto" trigger + autoplay plays immediately; the other
+         triggers wait for a user/scroll event before playing. */
+      const willAutostart = triggerMode === "auto" && autoplay;
+
+      try {
+        const lottie = await ensureLottieLib();
+
+        /* ---- NEW: preload="auto" -> prefetch the JSON up front ---- */
+        let animationData = null;
+        if (preload === "auto") {
+          animationData = await fetchAnimationData(src);
+        } else {
+          /* preload="none": if it won't autostart, defer the build entirely
+             until a trigger fires. If it WILL autostart, we still have to
+             build now, but we let lottie fetch via path (no early prefetch). */
+          if (!willAutostart) {
+            this._setupDeferredLoad(triggerMode, src);
+            return; // don't build yet — saves the fetch until needed
+          }
+        }
+
+        this._build(lottie, src, animationData, triggerMode);
+      } catch (err) {
+        console.error(err);
+      }
+    }
+
+    /* ---- NEW: builds the actual lottie animation ---- */
+    _build(lottie, src, animationData, triggerMode) {
+      if (this.anim) {
+        this.anim.destroy();
+        this.innerHTML = "";
+      }
+
+      const renderer = (this.getAttribute("renderer") || "svg").toLowerCase();
+      const autoplay = toBool(this.getAttribute("autoplay"), true);
+      const loop = toBool(this.getAttribute("loop"), true);
+
+      const config = {
+        container: this,
+        renderer: renderer === "canvas" ? "canvas" : "svg",
+        loop,
+        autoplay: triggerMode === "auto" ? autoplay : false,
+      };
+      /* Use in-memory data when we prefetched it, else fall back to path */
+      if (animationData) config.animationData = animationData;
+      else config.path = src;
+
+      this.anim = lottie.loadAnimation(config);
+      this._built = true;
+
+      this.anim.addEventListener("DOMLoaded", () => {
+        this._applySettings();
+        this.dispatchEvent(new CustomEvent("lottie:ready", { detail: { anim: this.anim } }));
+        this._setupTrigger(triggerMode);
+      });
+
+      this.anim.addEventListener("complete", () => {
+        this.dispatchEvent(new CustomEvent("lottie:complete", { detail: { anim: this.anim } }));
+      });
+    }
+
+    /* ---- NEW: for preload="none", wait for the trigger, THEN fetch+build ---- */
+    _setupDeferredLoad(mode, src) {
+      const buildNow = async () => {
+        const lottie = await ensureLottieLib();
+        const data = await fetchAnimationData(src);
+        this._build(lottie, src, data, mode);
+        // once built, kick off playback appropriate to the trigger
+        this._hasPlayedOnce = true;
+        this.play();
+      };
+
+      if (mode === "viewport") {
+        const threshold = parseFloat(this.getAttribute("threshold") || "0.3");
+        this._observer = new IntersectionObserver((entries) => {
+          entries.forEach((entry) => {
+            if (entry.isIntersecting && !this._built) buildNow();
+          });
+        }, { threshold });
+        this._observer.observe(this);
+      } else if (mode === "hover") {
+        this.addEventListener("mouseenter", () => { if (!this._built) buildNow(); }, { once: true });
+      } else if (mode === "click") {
+        this.addEventListener("click", () => { if (!this._built) buildNow(); }, { once: true });
+      } else {
+        // trigger="auto" but autoplay=false with preload=none:
+        // nothing auto-plays, so build lazily on first public play() call.
+        this._deferredBuild = buildNow;
+      }
+    }
+
+    _applySettings() {
+      if (!this.anim) return;
+      const reverse = toBool(this.getAttribute("reverse"), false);
+      this.anim.setDirection(reverse ? -1 : 1);
+
+      const durationAttr = this.getAttribute("duration");
+      if (durationAttr) {
+        const targetSeconds = parseFloat(durationAttr);
+        if (!isNaN(targetSeconds) && targetSeconds > 0) {
+          const nativeDurationSeconds = this.anim.getDuration(false);
+          const speed = nativeDurationSeconds / targetSeconds;
+          this.anim.setSpeed(speed);
+        }
+      } else {
+        this.anim.setSpeed(1);
+      }
+    }
+
+    _setupTrigger(mode) {
+      if (mode === "viewport") {
+        const threshold = parseFloat(this.getAttribute("threshold") || "0.3");
+        this._observer = new IntersectionObserver((entries) => {
+          entries.forEach((entry) => {
+            if (entry.isIntersecting && !this._hasPlayedOnce) {
+              this._hasPlayedOnce = true;
+              this.play();
+            }
+          });
+        }, { threshold });
+        this._observer.observe(this);
+      } else if (mode === "hover") {
+        this.addEventListener("mouseenter", () => this.play());
+        this.addEventListener("mouseleave", () => this.stop());
+      } else if (mode === "click") {
+        this.addEventListener("click", () => {
+          if (this.anim.isPaused) this.play();
+          else this.pause();
+        });
+      }
+    }
+
+    // Public API -----------------------------------------------------
+    play() {
+      /* NEW: if build was deferred (preload=none, no autostart), build on demand */
+      if (!this.anim && this._deferredBuild) { this._deferredBuild(); return; }
+      if (this.anim) this.anim.play();
+    }
+    pause() { if (this.anim) this.anim.pause(); }
+    stop() { if (this.anim) this.anim.stop(); }
+    setSpeed(n) { if (this.anim) this.anim.setSpeed(n); }
+    setDirection(dir) { if (this.anim) this.anim.setDirection(dir); }
+  }
+
+  if (!customElements.get("lottie-element")) {
+    customElements.define("lottie-element", LottieElement);
+  }
+})();
+</script>
